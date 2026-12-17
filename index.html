@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Smart ink preview</title>
+<style>
+  :root { font-family: -apple-system, "PingFang SC", sans-serif; }
+  body { margin: 0; background: #e9e9ec; overflow: hidden; }
+  header { position: fixed; inset: 0 0 auto 0; height: 52px; display: flex; gap: 14px; align-items: center;
+           padding: 0 16px; background: #fff; border-bottom: 1px solid #ddd; z-index: 2; font-size: 14px; }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; }
+  select, button { font: inherit; padding: 5px 10px; border-radius: 8px; border: 1px solid #ccc; background: #fff; }
+  button:hover { background: #f3f0ff; }
+  #desc { color: #666; font-size: 12px; max-width: 520px; line-height: 1.3; }
+  #stage { position: fixed; inset: 52px 0 0 0; }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  #err { position: fixed; left: 16px; bottom: 16px; right: 16px; max-height: 40vh; overflow: auto; margin: 0;
+         background: #2b1020; color: #ffc4d8; padding: 12px; border-radius: 8px; font-size: 12px; display: none; z-index: 3; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Smart ink preview</h1>
+  <select id="pen"></select>
+  <select id="paper"><option value="light">White paper</option><option value="dark">Dark paper</option></select>
+  <label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.25" value="2"></label>
+  <button id="replay">Replay demo</button>
+  <button id="clear">Clear</button>
+  <span id="desc"></span>
+</header>
+<div id="stage"><canvas id="paperCanvas"></canvas><canvas id="gl"></canvas></div>
+<pre id="err"></pre>
+<script>
+const $ = (id) => document.getElementById(id);
+const glCanvas = $("gl"), paperCanvas = $("paperCanvas");
+const gl = glCanvas.getContext("webgl2", { premultipliedAlpha: true, alpha: true, antialias: false });
+gl.getExtension("EXT_color_buffer_float");
+const PAPERS = { light: [0.99, 0.99, 0.98], dark: [0.12, 0.12, 0.14] };
+
+let prelude = "", pen = null, program = null, tileTex = null, tileUnits = 100;
+let strokes = [], demoTimers = [];
+const t0 = performance.now();
+const now = () => (performance.now() - t0) / 1000;
+const dpr = () => window.devicePixelRatio || 1;
+const ppp = () => parseFloat($("zoom").value) * dpr();   // target pixels per page point
+
+function showError(msg) { $("err").style.display = msg ? "block" : "none"; $("err").textContent = msg || ""; }
+
+const VERT = `#version 300 es
+in vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }`;
+
+function fragSource(penGlsl) {
+  return `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+uniform vec4 zoi_view; uniform vec4 zoi_paper; uniform vec4 zoi_target; uniform vec4 iParam[4];
+uniform sampler2D zoi_tile; uniform sampler2D zoi_pathTex; uniform sampler2D u_pts;
+uniform int u_n; uniform float u_r; uniform vec2 u_res;
+uniform vec4 u_color; uniform vec4 u_stroke; uniform vec4 u_nib; uniform vec3 u_path;
+out vec4 zoi_out;
+${prelude}
+#line 1
+${penGlsl}
+void main() {
+    vec2 zoi_pos = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y);
+    int nseg = max(u_n - 1, 1);
+    int best = 0; float bestD = 1e9;
+    for (int i = 0; i < 4096; i++) {
+        if (i >= nseg) break;
+        vec2 a = texelFetch(u_pts, ivec2(i, 0), 0).xy;
+        vec2 b = texelFetch(u_pts, ivec2(min(i + 1, u_n - 1), 0), 0).xy;
+        vec2 pa = zoi_pos - a, ba = b - a;
+        float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+        float d = length(pa - ba * h);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    if (bestD > u_r * zoi_paper.w + 6.0) discard;
+    vec4 A = texelFetch(u_pts, ivec2(best, 0), 0);
+    vec4 B = texelFetch(u_pts, ivec2(min(best + 1, u_n - 1), 0), 0);
+    vec4 TA = texelFetch(u_pts, ivec2(best, 1), 0);
+    vec4 TB = texelFetch(u_pts, ivec2(min(best + 1, u_n - 1), 1), 0);
+    vec4 zoi_seg = vec4(A.xy, B.xy);
+    vec4 zoi_shape = vec4(u_r, u_r, A.z, B.z);
+    vec4 zoi_tan = vec4(TA.xy, TB.xy);
+    vec4 zoi_nib = vec4(u_nib.x, (best == 0 ? 1.0 : 0.0) + (best == nseg - 1 ? 2.0 : 0.0), u_nib.z, u_nib.w);
+    vec4 zoi_stroke = u_stroke; vec4 zoi_color = u_color; vec4 zoi_path = vec4(u_path, 0.0); vec2 zoi_head = vec2(0.0);
+
+    vec2 zoi_pa = zoi_pos - zoi_seg.xy;
+    vec2 zoi_ba = zoi_seg.zw - zoi_seg.xy;
+    float zoi_hu = dot(zoi_pa, zoi_ba) / max(dot(zoi_ba, zoi_ba), 1e-6);
+    float zoi_h = clamp(zoi_hu, 0.0, 1.0);
+    vec2 zoi_off = zoi_pa - zoi_ba * zoi_h;
+    float zoi_dist = length(zoi_off);
+    float zoi_r = max(mix(zoi_shape.x, zoi_shape.y, zoi_h), 1e-3);
+    float zoi_ppp = max(zoi_view.z, 1e-6);
+    float zoi_spread = max(zoi_paper.w, 1.0);
+    Ink s;
+    vec2 zoi_dt = zoi_tan.zw - zoi_tan.xy;
+    float zoi_qb = dot(zoi_pa, zoi_dt) - dot(zoi_ba, zoi_tan.xy);
+    float zoi_qc = dot(zoi_pa, zoi_tan.xy);
+    float zoi_qd = zoi_qb * zoi_qb + 4.0 * dot(zoi_ba, zoi_dt) * zoi_qc;
+    float zoi_hs = zoi_qb < 0.0 && zoi_qd >= 0.0
+        ? clamp(-2.0 * zoi_qc / (zoi_qb - sqrt(zoi_qd)), 0.0, 1.0) : zoi_h;
+    s.along = mix(zoi_shape.z, zoi_shape.w, zoi_hs);
+    s.length = zoi_stroke.x;
+    s.across = zoi_dist / zoi_r;
+    s.side = (zoi_ba.x * zoi_pa.y - zoi_ba.y * zoi_pa.x) < 0.0 ? -1.0 : 1.0;
+    s.width = 2.0 * zoi_r / zoi_ppp;
+    s.spread = zoi_spread;
+    s.pos = zoi_view.xy + zoi_pos / zoi_ppp;
+    s.dir = normalize(mix(zoi_tan.xy, zoi_tan.zw, zoi_hs) + vec2(1e-6, 0.0));
+    s.normal = zoi_off / max(zoi_dist, 1e-4);
+    s.seed = zoi_stroke.y;
+    s.time = zoi_view.w;
+    s.px = 1.0 / zoi_ppp;
+    s.color = zoi_color;
+    s.paper = zoi_paper.rgb;
+    s.nib = max(zoi_nib.x, 1e-3);
+    bool zoi_open0 = mod(zoi_nib.y, 2.0) > 0.5;
+    bool zoi_open1 = zoi_nib.y > 1.5;
+    bool zoi_past = (zoi_hu < 0.0 && zoi_open0) || (zoi_hu > 1.0 && zoi_open1);
+    float zoi_ht = zoi_past ? zoi_hu : zoi_h;
+    float zoi_len = length(zoi_ba);
+    s.tileAlong = zoi_past ? mix(zoi_shape.z, zoi_shape.w, zoi_hu) : s.along;
+    s.tileCap = abs(zoi_ht - zoi_h) * zoi_len / zoi_r;
+    s.tileAcross = zoi_ht == zoi_h
+        ? s.across * s.side
+        : (zoi_ba.x * zoi_pa.y - zoi_ba.y * zoi_pa.x) / max(zoi_len, 1e-6) / zoi_r;
+    s.live = zoi_nib.z < -1.5 ? 1.0 : 0.0;
+    float zoi_age = zoi_view.w - zoi_nib.z;
+    s.age = zoi_nib.z < -1.5 ? 0.0
+        : (zoi_nib.z < 0.0 ? 1.0e6 : (zoi_age < -1.0 ? zoi_age + 3600.0 : max(zoi_age, 0.0)));
+    s.turn = zoi_nib.w * s.nib;
+    s.heading = zoi_head;
+    s.path = zoi_path.xyz;
+    s.own = vec3(s.tileAlong, s.tileAcross * zoi_r / zoi_ppp, s.width);
+    vec4 zoi_c = inkMain(s);
+    float zoi_a = clamp(zoi_c.a, 0.0, 1.0)
+        * (1.0 - smoothstep(zoi_spread - 1.0 / zoi_r, zoi_spread, s.across));
+    if (zoi_a < 1.0 / 255.0) discard;
+    zoi_out = vec4(clamp(zoi_c.rgb, 0.0, 1.0) * zoi_a, zoi_a);
+}`;
+}
+
+function compile(penGlsl) {
+  const mk = (type, src) => {
+    const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, mk(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, fragSource(penGlsl)));
+  gl.bindAttribLocation(prog, 0, "p");
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  const u = {};
+  for (const n of ["zoi_view", "zoi_paper", "zoi_target", "zoi_tile", "zoi_pathTex", "u_pts", "u_n", "u_r", "u_res",
+                   "u_color", "u_stroke", "u_nib", "u_path"]) u[n] = gl.getUniformLocation(prog, n);
+  prog.u = u;
+  return prog;
+}
+
+function loadTile(svg) {
+  return new Promise((resolve, reject) => {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (!svg) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+      tileUnits = 100; return resolve(tex);
+    }
+    const vb = svg.match(/viewBox='([^']+)'/)[1].split(/\s+/).map(Number);
+    tileUnits = vb[2] / vb[3] * 100;
+    const img = new Image();
+    img.onload = () => {
+      // As the engine stores pictures: 256 px per 100 units in one row of up to four or in a
+      // grid that holds bitmaps, 128 px in every other grid.
+      const rows = vb[3] / 100, cols = vb[2] / 100;
+      const perUnit = svg.includes("<image") || (rows <= 1 && cols <= 4) || rows <= 1 ? 2.56 : 1.28;
+      const c = document.createElement("canvas");
+      c.height = Math.round(vb[3] * perUnit); c.width = Math.round(vb[2] * perUnit);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      resolve(tex);
+    };
+    img.onerror = () => reject(new Error("The tile SVG did not load"));
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  });
+}
+
+function floatTex(w, h, data) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, data);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+  return tex;
+}
+
+// Per stroke: points in page points, cumulative length, tangents, and the path samples.
+function strokeData(st) {
+  const pts = st.pts, n = pts.length, k = ppp();
+  const along = [0];
+  for (let i = 1; i < n; i++) along.push(along[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+  const len = along[n - 1];
+  const tan = pts.map((_, i) => {
+    const a = pts[Math.max(i - 1, 0)], b = pts[Math.min(i + 1, n - 1)];
+    const dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy) || 1;
+    return n > 1 ? [dx / l, dy / l] : [1, 0];
+  });
+  const data = new Float32Array(n * 2 * 4);
+  pts.forEach((p, i) => {
+    data.set([p.x * k, p.y * k, along[i], 0], i * 4);
+    data.set([tan[i][0], tan[i][1], 0, 0], (n + i) * 4);
+  });
+  const gap = Math.max(len / 3000, 0.5), count = Math.max(Math.floor(len / gap) + 2, 2);
+  const rows = Math.ceil(count / 1024), path = new Float32Array(1024 * rows * 4);
+  let j = 0, half = pen.width / 2;
+  for (let i = 0; i < count; i++) {
+    const a = Math.min(i * gap, len);
+    while (j < n - 2 && along[j + 1] < a) j++;
+    const p0 = pts[j], p1 = pts[Math.min(j + 1, n - 1)];
+    const seg = Math.max(along[Math.min(j + 1, n - 1)] - along[j], 1e-6), t = Math.min(Math.max((a - along[j]) / seg, 0), 1);
+    const dx = p1.x - p0.x, dy = p1.y - p0.y, l = Math.hypot(dx, dy) || 1;
+    path.set([p0.x + dx * t, p0.y + dy * t, dx / l * half, dy / l * half], i * 4);
+  }
+  return { n, len, data, gap, count, path, rows };
+}
+
+function hexColor(h) { const v = parseInt(h.slice(1), 16); return [(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255, 1]; }
+
+function drawPaper() {
+  const c = paperCanvas, ctx = c.getContext("2d"), p = PAPERS[$("paper").value];
+  ctx.fillStyle = `rgb(${p.map((v) => v * 255).join(",")})`;
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.fillStyle = $("paper").value === "light" ? "#c9c9cf" : "#3a3a42";
+  const step = 24 * ppp();
+  for (let x = step / 2; x < c.width; x += step) for (let y = step / 2; y < c.height; y += step) ctx.fillRect(x - dpr(), y - dpr(), 2 * dpr(), 2 * dpr());
+}
+
+function resize() {
+  for (const c of [glCanvas, paperCanvas]) { c.width = c.clientWidth * dpr(); c.height = c.clientHeight * dpr(); }
+  drawPaper();
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!program || !pen) return;
+  gl.useProgram(program);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  const u = program.u, t = now(), paper = PAPERS[$("paper").value];
+  for (const st of strokes) {
+    if (st.pts.length < 1) continue;
+    const d = strokeData(st);
+    const ptsTex = floatTex(d.n, 2, d.data), pathTex = floatTex(1024, d.rows, d.path);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tileTex);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, pathTex);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, ptsTex);
+    gl.uniform1i(u.zoi_tile, 0); gl.uniform1i(u.zoi_pathTex, 1); gl.uniform1i(u.u_pts, 2);
+    gl.uniform4f(u.zoi_view, 0, 0, ppp(), t);
+    gl.uniform4f(u.zoi_paper, paper[0], paper[1], paper[2], pen.spread);
+    gl.uniform4f(u.zoi_target, glCanvas.width, glCanvas.height, tileUnits, 0);
+    gl.uniform1i(u.u_n, d.n);
+    gl.uniform1f(u.u_r, pen.width / 2 * ppp());
+    gl.uniform2f(u.u_res, glCanvas.width, glCanvas.height);
+    gl.uniform4fv(u.u_color, hexColor(pen.color));
+    gl.uniform4f(u.u_stroke, d.len, st.seed, 0, 0);
+    gl.uniform4f(u.u_nib, pen.width, 0, st.lift == null ? -2 : st.lift, 0);
+    gl.uniform3f(u.u_path, 0, d.count, d.gap);
+    // Shade only the stroke's box grown by its spread, as the engine draws only near a stroke.
+    const k = ppp(), pad = (pen.width / 2 * (pen.spread || 1) + 2) * k;
+    const xs = st.pts.map((p) => p.x * k), ys = st.pts.map((p) => p.y * k);
+    const x0 = Math.floor(Math.min(...xs) - pad), x1 = Math.ceil(Math.max(...xs) + pad);
+    const y0 = Math.floor(Math.min(...ys) - pad), y1 = Math.ceil(Math.max(...ys) + pad);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(x0, glCanvas.height - y1, x1 - x0, y1 - y0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.deleteTexture(ptsTex); gl.deleteTexture(pathTex);
+  }
+}
+
+// Pointer drawing.
+let active = null;
+glCanvas.addEventListener("pointerdown", (e) => {
+  glCanvas.setPointerCapture(e.pointerId);
+  active = { pts: [toPage(e)], lift: null, seed: Math.random() };
+  strokes.push(active);
+});
+glCanvas.addEventListener("pointermove", (e) => {
+  if (!active) return;
+  const p = toPage(e), q = active.pts[active.pts.length - 1];
+  if (Math.hypot(p.x - q.x, p.y - q.y) > 1.2) active.pts.push(p);
+});
+const lift = () => { if (active) { active.lift = now(); active = null; } };
+glCanvas.addEventListener("pointerup", lift);
+glCanvas.addEventListener("pointercancel", lift);
+function toPage(e) { const r = glCanvas.getBoundingClientRect(), k = parseFloat($("zoom").value); return { x: (e.clientX - r.left) / k, y: (e.clientY - r.top) / k }; }
+
+// Demo strokes, written at about 120 points a second, the pace of ordinary handwriting.
+function demo() {
+  demoTimers.forEach(clearTimeout); demoTimers = []; strokes = [];
+  const k = parseFloat($("zoom").value), W = glCanvas.clientWidth / k, H = glCanvas.clientHeight / k;
+  const paths = [
+    (u) => ({ x: W * (0.1 + 0.8 * u), y: H * 0.2 }),
+    (u) => ({ x: W * (0.1 + 0.8 * u), y: H * 0.47 + Math.sin(u * Math.PI * 2) * H * 0.08 }),
+    (u) => ({ x: W * (0.12 + 0.76 * u) + Math.cos(u * Math.PI * 6) * 26, y: H * 0.78 - Math.sin(u * Math.PI * 6) * 26 }),
+  ];
+  let start = 300;
+  for (const f of paths) {
+    let len = 0, prev = f(0);
+    for (let i = 1; i <= 200; i++) { const p = f(i / 200); len += Math.hypot(p.x - prev.x, p.y - prev.y); prev = p; }
+    const dur = len / 120 * 1000, steps = Math.ceil(len / 3);
+    demoTimers.push(setTimeout(() => {
+      const st = { pts: [f(0)], lift: null, seed: Math.random() };
+      strokes.push(st);
+      const begun = performance.now();
+      const tick = () => {
+        const u = Math.min((performance.now() - begun) / dur, 1);
+        const want = Math.ceil(u * steps);
+        while (st.pts.length <= want) st.pts.push(f(st.pts.length / steps));
+        if (u < 1) requestAnimationFrame(tick); else st.lift = now();
+      };
+      tick();
+    }, start));
+    start += dur + 500;
+  }
+}
+
+async function selectPen(name) {
+  try {
+    pen = await (await fetch(`pens/${name}.json?${Date.now()}`)).json();
+    $("desc").textContent = pen.description;
+    tileTex = await loadTile(pen.tile);
+    program = compile(pen.glsl || "vec4 inkMain(Ink s) { return inkTile(s); }");
+    showError("");
+    demo();
+  } catch (e) { program = null; showError(String(e.message || e)); }
+}
+
+async function init() {
+  prelude = await (await fetch("engine/prelude.glsl")).text();
+  const names = await (await fetch(`pens/index.json?${Date.now()}`)).json();
+  $("pen").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
+  const want = new URLSearchParams(location.search).get("pen");
+  if (want && names.includes(want)) $("pen").value = want;
+  if (new URLSearchParams(location.search).get("paper") === "dark") $("paper").value = "dark";
+  resize();
+  await selectPen($("pen").value);
+  requestAnimationFrame(frame);
+}
+
+$("pen").onchange = () => selectPen($("pen").value);
+$("paper").onchange = drawPaper;
+$("zoom").oninput = () => { drawPaper(); };
+$("replay").onclick = demo;
+$("clear").onclick = () => { demoTimers.forEach(clearTimeout); strokes = []; };
+window.addEventListener("resize", resize);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+init();
+</script>
+</body>
+</html>
